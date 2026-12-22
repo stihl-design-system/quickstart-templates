@@ -57,13 +57,18 @@ const BREAKPOINTS = [319, 320, 768, 1024, 1536];
 const BREAKPOINTS_EXTENDED = [1668, 1920, 2560];
 const BASE_URL = 'http://localhost:3000';
 const STABLE_PAGE_TIMEOUT = 10000;
+// Playwright needs at least two equal screenshots in a row. A full page
+// screenshot in Webkit takes about two seconds on the CI runner, so the
+// default of 5000ms only leaves room for two of them.
+const SCREENSHOT_TIMEOUT = 15000;
 
 /**
  * Waits for rendering work that `networkidle` does not cover and that makes
  * screenshots flaky (especially in Webkit): pending web fonts, images that are
- * not yet loaded/decoded and DSIcon placeholders whose SVG is still being
- * imported lazily. Only elements intersecting the viewport are awaited, since
- * the lazy loaders never pick up hidden, off-screen or clipped ones.
+ * not yet loaded/decoded (including images loaded by CSS, e.g. backgrounds)
+ * and DSIcon placeholders whose SVG is still being imported lazily. Only
+ * elements intersecting the viewport are awaited, since the lazy loaders never
+ * pick up hidden, off-screen or clipped ones.
  *
  * The wait is bounded: content that never settles (e.g. an icon that fails to
  * import) should surface as a screenshot diff, not as a test timeout.
@@ -118,10 +123,31 @@ export const waitForStablePage = async (page: Page): Promise<void> => {
 
   await page.evaluate(async () => {
     await document.fonts.ready;
+
+    // Images loaded by CSS (e.g. the hero background) are not part of
+    // `document.images`. Webkit decodes them asynchronously when they are
+    // painted for the first time, so the first screenshot would miss them.
+    const cssImageUrls = performance
+      .getEntriesByType('resource')
+      .filter(
+        (entry) =>
+          (entry as PerformanceResourceTiming).initiatorType === 'css' &&
+          /\.(avif|webp|jpe?g|png)(\?|$)/i.test(entry.name)
+      )
+      .map((entry) => entry.name);
+    const cssImages = Array.from(new Set(cssImageUrls)).map((url) => {
+      const image = new Image();
+      image.src = url;
+      return image;
+    });
+
     await Promise.all(
-      Array.from(document.images)
-        .filter((image) => image.complete && image.naturalWidth > 0)
-        .map((image) => image.decode().catch(() => undefined))
+      [
+        ...Array.from(document.images).filter(
+          (image) => image.complete && image.naturalWidth > 0
+        ),
+        ...cssImages,
+      ].map((image) => image.decode().catch(() => undefined))
     );
   });
 };
@@ -143,6 +169,7 @@ const takeScreenshot = async (
     animations: 'disabled',
     threshold: 0.1,
     maxDiffPixelRatio: 0,
+    timeout: SCREENSHOT_TIMEOUT,
     ...screenshotOptions,
   });
 };
